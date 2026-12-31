@@ -1,12 +1,23 @@
-"""Point d'entrée — lance tous les workers asyncio (aucun serveur HTTP).
+"""Point d'entrée — lance tous les workers asyncio.
 
-Tâches lancées en parallèle :
+Tâches toujours lancées :
   • consumer feeds:commands  (abonnements / désabonnements)
   • scheduler tick           (polling YouTube / RSS / Twitch / Instagram)
   • worker Bluesky Jetstream (websocket temps réel)
   • heartbeat                (healthcheck Railway via Redis)
   • health monitor           (heartbeat sortant vers le Moddy Health Monitor)
   • betterstack heartbeat    (heartbeat sortant vers Better Stack, toutes les 3 min)
+
+  • lives YouTube programmés (si `YOUTUBE_API_KEY`)
+
+Tâches du temps réel, si une URL publique et `PUSH_SECRET` sont fournis :
+  • serveur HTTP des callbacks (`app/http_server.py`)
+  • renouvellement WebSub    (YouTube + flux RSS qui déclarent un hub)
+  • réconciliation EventSub  (Twitch)
+
+Le push est un **accélérateur**, jamais une dépendance : sans configuration, le
+service fonctionne en polling, et si le push tombe en marche, le bail
+`state.push_until` expire et le polling rapide reprend de lui-même.
 
 Arrêt propre sur SIGINT/SIGTERM : annulation des tâches puis fermeture des pools.
 """
@@ -72,6 +83,28 @@ async def main() -> None:
     if settings.bluesky_enabled:
         bluesky: BlueskyConnector = get_connector("bluesky")  # type: ignore[assignment]
         tasks.append(asyncio.create_task(bluesky.run(), name="bluesky"))
+
+    if settings.youtube_api_key:
+        from app.connectors.youtube import run_upcoming_worker
+
+        tasks.append(asyncio.create_task(run_upcoming_worker(), name="youtube-upcoming"))
+    else:
+        log.warning("YOUTUBE_API_KEY absent: lives and durations of videos are not known")
+
+    if settings.push_configured:
+        from app import http_server, websub
+        from app.connectors import twitch_eventsub
+
+        tasks.append(asyncio.create_task(http_server.run_server(), name="http-server"))
+        tasks.append(asyncio.create_task(websub.run_renewal_worker(), name="websub-renewal"))
+        if settings.twitch_configured:
+            tasks.append(asyncio.create_task(twitch_eventsub.run(), name="twitch-eventsub"))
+        log.info("push enabled (%s)", settings.public_url)
+    else:
+        log.warning(
+            "push disabled, polling only: needs a public HTTPS domain and PUSH_SECRET "
+            "(32 characters or more)"
+        )
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

@@ -25,6 +25,7 @@ from app.core import redis as r
 from app.core.db import Target, fetch_active_targets, update_target_meta_stamped
 from app.core.events import make_event, publish_event
 from app.core.http import get_http
+from app.core.tasks import spawn
 from app.logging_config import get_logger
 
 log = get_logger(__name__)
@@ -140,7 +141,7 @@ class BlueskyConnector(Connector):
         """Boucle de connexion Jetstream avec backoff exponentiel et reprise cursor."""
         await self._load_targets()
         # Refresh profils en tâche de fond (throttlé, borné, timers persistés).
-        asyncio.create_task(self._refresh_profiles_loop(), name="bluesky-meta")
+        spawn(self._refresh_profiles_loop(), "bluesky-meta")
         backoff = 1
         host_idx = 0
 
@@ -221,6 +222,8 @@ class BlueskyConnector(Connector):
                 author_name=self._names.get(did, did),
                 author_avatar=self._avatars.get(did),
                 content=(rec.get("text") or "")[:300],
+                description=rec.get("text"),
+                author_url=f"https://bsky.app/profile/{did}",
                 url=f"https://bsky.app/profile/{did}/post/{rkey}",
                 thumbnail=self._extract_image(did, rec),
                 published_at=rec.get("createdAt"),

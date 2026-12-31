@@ -112,17 +112,39 @@ que soit la plateforme** :
 {
   "event_id": "youtube:dQw4w9WgXcQ",
   "platform": "youtube",
-  "type": "video",                   // video | post | live | article
+  "type": "video",                   // video | short | live | post | article
   "target_id": "UCxxxxxxxx",         // corrèle avec social_subscriptions
   "author_name": "MrBeast",
   "author_avatar": "https://…",
+  "author_url": "https://…",
   "title": "…",
-  "content": "…",
+  "content": "…",                    // historique : préférer description / game
+  "description": "…",                // ≤ 2000 caractères, texte brut
   "url": "https://…",
   "thumbnail": "https://…",
-  "published_at": "2026-06-12T14:30:00Z"
+  "image": "https://…",
+  "duration": 754,                   // secondes
+  "game": "Just Chatting",
+  "viewers": 1234,
+  "published_at": "2026-06-12T14:30:00Z",
+  "detected_at": "2026-06-12T14:30:08Z",
+  "via": "push"                      // push | upcoming | absent = poll
 }
 ```
+
+| Champ | youtube | twitch | bluesky | rss |
+|---|---|---|---|---|
+| `type` | video, short, live | live | post | article |
+| `title` | oui | oui | | oui |
+| `description` | oui | | texte du post | résumé de l'article |
+| `thumbnail` | oui | oui | 1ʳᵉ image | |
+| `image` | | | | oui |
+| `duration` | vidéos, shorts | | | |
+| `game`, `viewers` | `viewers` (lives) | oui | | |
+| `author_url` | oui | oui | oui | site du flux |
+
+`published_at` est toujours en ISO 8601 UTC. Pour un live programmé ou une
+première, c'est le début réel. L'écart avec `detected_at` est la latence du service.
 
 > Les champs optionnels absents (ex. `thumbnail` pour un post Bluesky sans image)
 > sont **omis** du JSON. Toujours utiliser `.get()` côté bot.
@@ -150,8 +172,9 @@ fois (fenêtre 7 jours). La queue est bornée à 10 000 entrées (`maxlen` appro
 
 | `type` | Plateforme(s) | Suggestion d'embed |
 |---|---|---|
-| `video` | youtube | « 📺 Nouvelle vidéo » + thumbnail maxres |
-| `live` | twitch | « 🔴 En live » + jeu (`content`) + thumbnail |
+| `video` | youtube | « Nouvelle vidéo » + miniature |
+| `short` | youtube | « Nouveau short » |
+| `live` | youtube, twitch | « En live » + jeu (`game`, Twitch) + miniature |
 | `post` | bluesky | « 🦋 Nouveau post » + `content` (≤ 300 car.) |
 | `article` | rss | « 📰 Nouvel article » + `content` |
 
@@ -163,9 +186,9 @@ dans la réponse.
 
 | Plateforme | Min | Max | Défaut |
 |---|---|---|---|
-| youtube | 60 s | 3600 s | 300 s |
-| twitch | 30 s | 600 s | 60 s |
-| rss | 120 s | 3600 s | 300 s |
+| youtube | 30 s | 3600 s | 120 s |
+| twitch | 10 s | 600 s | 30 s |
+| rss | 60 s | 60 s | 60 s |
 | instagram (futur) | 600 s | 86400 s | 1800 s |
 | bluesky | — | — | temps réel (paramètre **ignoré**) |
 

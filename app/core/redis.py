@@ -20,6 +20,10 @@ CONSUMER_GROUP = "moddy-feeds"
 KEY_HEARTBEAT = "feeds:heartbeat"
 KEY_BLUESKY_CURSOR = "feeds:bluesky:cursor"
 KEY_TWITCH_TOKEN = "feeds:twitch:token"
+# Lives et premières YouTube programmés, en attente de leur début (hash
+# video_id → JSON). Dans Redis et pas dans `targets.state` : un poll et un push
+# simultanés réécrivent l'état en entier et pourraient perdre une entrée.
+KEY_YOUTUBE_UPCOMING = "feeds:youtube:upcoming"
 
 # TTL de la dédup des événements (7 jours, cf. PROMPT §3).
 DEDUP_TTL_SECONDS = 604_800
