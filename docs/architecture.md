@@ -13,10 +13,10 @@
 │  Consumer feeds:commands          Connecteurs                             │
 │  (subscribe / unsubscribe)   ┌─────────────────────────────────┐          │
 │         │                    │ YouTube   → WebSub + polling     │          │
-│         ▼                    │ Twitch    → EventSub WS + polling│          │
+│         ▼                    │ Twitch    → EventSub + polling   │          │
 │  PostgreSQL dédiée           │ Bluesky   → websocket Jetstream  │          │
 │  (targets + state)           │ Instagram → scraper tiers (off)  │          │
-│         ▲                    │ RSS       → polling conditionnel │          │
+│         ▲                    │ RSS       → WebSub + polling     │          │
 │         │                    └───────────────┬─────────────────┘          │
 │  Scheduler (tick 2 s)                        │                            │
 │         └────────────────────► normalize + dédup (Redis)                  │
@@ -34,42 +34,44 @@ Chaque plateforme a un **chemin rapide** (push) et un **chemin de repli**
 (polling). Le polling n'est jamais désactivé : il sert de filet quand le push
 n'est pas configuré, tombe, ou rate un événement.
 
-| Service | Chemin rapide | Repli | Latence médiane |
-|---|---|---|---|
-| YouTube | WebSub (HTTP entrant) | polling feed Atom | ~10 s (push) / ~1-2 min |
-| Twitch | EventSub WebSocket (sortant) | polling Helix `/streams` | ~2 s (push) / ~15 s |
-| Bluesky | Websocket Jetstream (sortant) | — | ~1 s |
-| RSS | — | polling conditionnel (ETag) | ~1,5 min |
-| Instagram | — | aucune méthode propre — connecteur off | — |
+| Service | Chemin rapide | Repli |
+|---|---|---|
+| YouTube | WebSub (HTTP entrant) | feed Atom, copie fraîche à chaque lecture |
+| Twitch | EventSub webhook (HTTP entrant) | polling Helix `/streams`, 100 chaînes par requête |
+| Bluesky | websocket Jetstream (sortant) | — |
+| RSS | WebSub, si le flux déclare un hub | polling conditionnel (ETag) |
+| Instagram | — (connecteur off) | — |
+
+Les latences ne sont pas écrites ici : elles se **mesurent** (`operations.md`,
+§ Surveiller la latence).
 
 Les deux chemins produisent le **même `event_id`**, donc la dédup Redis garantit
 une notification unique : le transport le plus rapide gagne, l'autre est ignoré.
 
 ### Le cas particulier du HTTP entrant
 
-Le service était initialement un worker pur, sans aucun port ouvert. WebSub
-YouTube fait exception : c'est le seul gain de latence majeur qui n'a pas
-d'équivalent en connexion sortante côté Google, et le feed Atom est le chemin le
-plus lent du service (le feed lui-même met 1 à 5 min à refléter une publication).
+Le service était initialement un worker pur, sans aucun port ouvert. Le push
+l'exige : YouTube et RSS n'ont pas d'équivalent sortant, et le websocket sortant
+de Twitch est plafonné à un coût total de 10 par compte, soit une dizaine de
+chaînes. L'exception est **contenue** dans `app/http_server.py` :
 
-L'exception est donc **contenue** :
-
-- un seul module (`app/websub.py`), une seule route utile, démarré uniquement si
-  `WEBSUB_CALLBACK_URL` **et** `WEBSUB_SECRET` sont fournis ;
-- toute notification est vérifiée en HMAC (`X-Hub-Signature`), et un challenge
-  d'abonnement n'est confirmé que pour une cible déjà connue en base ;
-- sans ces variables, aucun port n'est ouvert et le service se comporte
-  exactement comme avant.
-
-Twitch n'a pas eu besoin de cette exception : EventSub existe en transport
-websocket **sortant**, le même modèle que Bluesky.
+- il ne démarre que si une URL publique HTTPS (`PUBLIC_URL`, ou
+  `RAILWAY_PUBLIC_DOMAIN`) **et** `PUSH_SECRET` (32 caractères) sont fournis ;
+- **WebSub** (`app/websub.py`) : URL propre à chaque cible, avec un jeton dérivé
+  du secret (WebSub n'authentifie pas les demandes : sans lui, n'importe qui
+  pourrait faire désabonner une chaîne) ; notification signée avec un secret
+  propre à la cible ;
+- **EventSub** (`app/connectors/twitch_eventsub.py`) : message signé, refusé
+  au-delà de 10 minutes ;
+- `GET /health` répond `ok`, c'est la seule route sans authentification.
 
 ### Auto-cicatrisation du régime push
 
 Une cible couverte par un transport push porte un `state.push_until` (un bail
 daté, persisté en base). Tant qu'il est valide, le scheduler ralentit son
-polling au plancher `PUSH_FALLBACK_INTERVAL` (900 s). Le bail est court et
-renouvelé par le worker push ; s'il cesse de l'être — websocket mort, lease
+polling au plancher de `PUSH_FALLBACK_INTERVALS` (YouTube 300 s, Twitch 60 s, RSS 600 s : un
+push perdu n'est rattrapé que par ce poll). Le bail est court et
+renouvelé par le worker push ; s'il cesse de l'être — domaine coupé, lease
 WebSub non renouvelé, révocation — il expire et **le polling rapide reprend
 sans intervention**. Aucun code de bascule explicite, donc aucun état incohérent
 possible entre « je crois être en temps réel » et « je le suis ».
@@ -90,15 +92,17 @@ possible entre « je crois être en temps réel » et « je le suis ».
 | `commands` | Consume `feeds:commands`, répond sur `feeds:replies` | `app/commands.py` |
 | `scheduler` | Tick 2 s : poll les cibles dues (YouTube/RSS/Twitch/IG) | `app/schedulers.py` |
 | `bluesky` | Websocket Jetstream temps réel | `app/connectors/bluesky.py` |
+| `youtube-upcoming` | Lives et premières programmés : notifiés à leur début (si `YOUTUBE_API_KEY`) | `app/connectors/youtube.py` |
 | `heartbeat` | `SET feeds:heartbeat` toutes les 30 s | `app/schedulers.py` |
 
-Workers conditionnels (accélérateurs, jamais des dépendances) :
+Workers du temps réel (accélérateurs, jamais des dépendances), lancés si une URL
+publique et `PUSH_SECRET` sont fournis :
 
-| Worker | Condition | Fichier |
+| Worker | Rôle | Fichier |
 |---|---|---|
-| `twitch-eventsub` | `TWITCH_USER_REFRESH_TOKEN` défini | `app/connectors/twitch_eventsub.py` |
-| `websub-server` | `WEBSUB_CALLBACK_URL` + `WEBSUB_SECRET` | `app/websub.py` |
-| `websub-renewal` | idem | `app/websub.py` |
+| `http-server` | Reçoit les callbacks | `app/http_server.py` |
+| `websub-renewal` | (Ré)abonne YouTube et les flux RSS à leur hub | `app/websub.py` |
+| `twitch-eventsub` | Aligne les abonnements Twitch sur les cibles toutes les 10 min | `app/connectors/twitch_eventsub.py` |
 
 Chaque worker est résilient : une commande ou un tick qui plante est loggé sans
 tuer la boucle. Si une tâche meurt complètement, le process s'arrête et Railway
@@ -125,13 +129,17 @@ demandé par le bot n'est pas appliqué tel quel :
 
 | Régime | Condition | Effet |
 |---|---|---|
-| push | `state.push_until` dans le futur | ralenti au plancher 900 s |
+| push | `state.push_until` dans le futur | ralenti au plancher de la plateforme |
 | chaud | `last_event_at` < 2 h | accéléré ×3 |
 | normal | — | intervalle demandé |
 
 Le résultat est toujours borné par le minimum de la plateforme. Le régime chaud
 paie parce que les publications sont corrélées (série de vidéos, redémarrage de
 stream après une coupure).
+
+**4. Un site lent ne retarde personne.** Le tick lance les polls sans attendre
+leur fin (les cibles sont déjà réservées) ; il cesse d'en lancer au-delà de
+`SCHEDULER_BATCH_LIMIT` polls en cours.
 
 - YouTube/RSS/Instagram → un poll par cible (concurrence `POLL_CONCURRENCY`).
 - Twitch → paquets de 100 pour `/streams`, les paquets **en parallèle**.
@@ -156,6 +164,8 @@ app/
 ├── logging_config.py  # logs console (dev) / JSON Railway (prod)
 ├── commands.py        # consumer feeds:commands → feeds:replies
 ├── schedulers.py      # tick scheduler + heartbeat
+├── http_server.py     # callbacks push (seul HTTP entrant, optionnel)
+├── websub.py          # WebSub YouTube + RSS
 ├── connectors/        # un module par plateforme (interface commune)
 └── core/              # infra partagée
     ├── redis.py       # client + noms de streams/clés

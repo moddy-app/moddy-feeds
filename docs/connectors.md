@@ -7,6 +7,7 @@ Chaque plateforme est un module dans `app/connectors/` qui implémente l'interfa
 async def resolve(identifier) -> ResolvedTarget   # identifiant libre → forme canonique
 async def prime(target)                            # 1er poll : marquer le contenu vu
 async def poll(target) -> list[event]              # pollers : retourne les events à publier
+async def parse_push(body, target) -> list[event]  # contenu poussé par WebSub
 async def on_subscribe(target)                     # hook (Bluesky : ajoute le DID)
 async def on_unsubscribe(target_id)                # hook (Bluesky : retire le DID)
 ```
@@ -16,63 +17,58 @@ filtre selon la config (`BLUESKY_ENABLED`, `INSTAGRAM_ENABLED`).
 
 ---
 
-## YouTube (`youtube.py` + `../app/websub.py`)
+## YouTube (`youtube.py`, `youtube_details.py`)
 
-- **Détection rapide (optionnelle) :** **WebSub**. À l'abonnement, le service
-  demande au hub `pubsubhubbub.appspot.com` de pousser les futures vidéos ; la
-  notification arrive en ~10 s au lieu de 1-2 min. Actif seulement si
-  `WEBSUB_CALLBACK_URL` + `WEBSUB_SECRET` sont configurés.
-- **Détection de repli (toujours active) :** polling du feed Atom public, sans
-  clé ni quota : `https://www.youtube.com/feeds/videos.xml?channel_id=UC…`
-- **Conditionnel :** envoie `If-None-Match` (ETag) → `304` = rien de neuf.
-- **Cohabitation :** les deux chemins passent par `parse_feed()`, donc produisent
-  le même `event_id` (`youtube:{video_id}`) → une seule notification. Tant que le
-  lease WebSub est valide (`state.push_until`), le poll de la chaîne est ralenti
-  à 900 s ; si le lease expire sans renouvellement, le poll rapide reprend seul.
-- **Sécurité du callback :** notification vérifiée en HMAC (`X-Hub-Signature`),
-  challenge d'abonnement confirmé uniquement pour une chaîne connue en base,
-  corps borné à 1 Mo, `channel_id` relu **dans le feed** et non dans le topic.
-- **Forme canonique :** `channel_id` (`UC…`).
-- **Résolution @handle :**
-  - Avec `YOUTUBE_API_KEY` (recommandé) : Data API v3 `channels?forHandle=` →
-    `id` + `title` + `thumbnails` (1 unité de quota/abonnement).
-  - Sans clé : scraping du HTML de `youtube.com/@handle` (extraction `channelId`).
-  - Si l'identifiant est déjà un `UC…` ou une URL `/channel/`, on récupère juste
-    le nom via le feed Atom.
-- **Filtres :** re-publications/contenus de plus de 24 h (`too_old`) et lives
-  programmés (date `published` future) sont ignorés.
-- **Premier poll :** toutes les vidéos existantes sont marquées vues (pas de
-  rafale de 15 notifs à l'abonnement).
+- **Push :** WebSub (`app/websub.py`), hub `pubsubhubbub.appspot.com`.
+- **Repli :** feed Atom public, sans clé ni quota. ⚠️ YouTube met ce feed en
+  cache **15 minutes** (`cache-control: max-age=900`, constaté en 2026-12, et
+  aucun `ETag`) : la requête porte donc un paramètre `t` variable, sinon un poll
+  par minute relit la même copie.
+- **Forme canonique :** `channel_id` (`UC…`). Un @handle est résolu par la Data
+  API si `YOUTUBE_API_KEY` est présent, sinon en lisant la page de la chaîne.
+- **Type d'une vidéo :**
+
+  | `type` | Comment on le sait |
+  |---|---|
+  | `live` | Data API : diffusion en cours, sans durée |
+  | `short` | lien `/shorts/` dans le feed, sinon `youtube.com/shorts/{id}` répond 200 (303 pour une vidéo) |
+  | `video` | tout le reste, premières comprises |
+
+- **Lives et premières programmés :** pas notifiés à leur création. Ils attendent
+  dans `feeds:youtube:upcoming` (Redis) ; `run_upcoming_worker` les vérifie toutes
+  les 30 s autour de l'heure annoncée (de 15 min avant à 2 h après), toutes les
+  30 min sinon, et publie quand ils commencent.
+- **Sans `YOUTUBE_API_KEY`** (ou quota épuisé : pause de 30 min) : tout est notifié
+  quand même, mais un live est annoncé comme une vidéo, dès sa programmation, et
+  `duration` / `viewers` manquent. La description manque aussi quand la vidéo
+  arrive par le push, qui ne la contient pas.
+- **Filtres :** contenus de plus de 24 h ignorés ; l'API n'est appelée que pour
+  des vidéos jamais vues.
+- **Premier poll :** vidéos existantes marquées vues, sauf les lives à venir.
+- **XML :** lu avec `defusedxml` (le callback est public).
 
 ---
 
-## Twitch (`twitch.py` + `twitch_eventsub.py`)
+## Twitch (`twitch.py`, `twitch_eventsub.py`)
 
-- **Détection rapide (optionnelle) :** **EventSub en transport WebSocket** —
-  connexion *sortante*, comme Bluesky. `stream.online` arrive en ~2 s.
-  Nécessite un **user access token** (`TWITCH_USER_REFRESH_TOKEN`, cf.
-  `.env.example`) ; le refresh token tourne et est persisté dans Redis.
-  Plafond Twitch : **300 abonnements par session** — au-delà, les cibles sont
-  priorisées par activité récente et le reste reste en polling.
-- **Détection de repli (toujours active) :** polling Helix `GET /streams`,
-  **jusqu'à 100 user_id par requête**, les paquets en parallèle. Réponse riche :
-  titre, jeu, viewers, thumbnail — pas de 2ᵉ appel.
-- **Cohabitation :** les deux chemins passent par `make_live_event()`, donc
-  produisent le même `event_id` (`twitch:{stream_id}`). Sur notification
-  EventSub, un appel `/streams` enrichit le payload (titre/jeu/miniature) ; s'il
-  n'est pas encore à jour, l'événement est publié quand même, en version courte.
-- **Token applicatif :** client credentials, **caché dans Redis**
-  (`feeds:twitch:token`, TTL = `expires_in - 300 s`).
-- **Forme canonique :** `user_id` Twitch.
-- **Résolution login :** Helix `GET /users?login=` → `id`, `display_name`,
-  `profile_image_url`. Supporte aussi une URL `twitch.tv/login`.
-- **Transitions :** offline→live publie un event `type=live` (id = `stream.id`,
-  unique). live→offline est confirmé sur **3 cycles consécutifs** avant de reset
-  `live=False` (anti micro-coupure → pas de fausse re-notif au retour).
-- **Batching :** le scheduler regroupe les cibles Twitch dues en paquets de 100,
-  émis en parallèle (en série, 500 cibles = 5 aller-retours avant la 1ʳᵉ notif).
-- **Prérequis :** `TWITCH_CLIENT_ID` + `TWITCH_CLIENT_SECRET`. Sans eux, les
-  abonnements Twitch répondent `twitch_not_configured`.
+- **Push :** EventSub **webhook**, avec le token applicatif. Le websocket n'est pas
+  utilisé : son coût total est plafonné à 10 par compte, et suivre une chaîne qui
+  n'a pas autorisé l'application coûte 1.
+- **Réconciliation (10 min) :** crée les abonnements manquants, supprime ceux des
+  chaînes plus suivies, recrée ceux que Twitch a suspendus, renouvelle les baux.
+  Les abonnements d'un autre callback (autre environnement) ne sont pas touchés.
+- **Enrichissement :** `/streams` (titre, jeu, spectateurs), sinon `/channels`,
+  qui connaît le titre et le jeu avant que le live n'apparaisse dans `/streams`.
+- **Repli :** polling Helix `GET /streams`, 100 chaînes par requête, en parallèle.
+- **Même `event_id`** des deux côtés (`twitch:{stream_id}`) → une notification.
+- **Token applicatif :** client credentials, gardé dans Redis
+  (`feeds:twitch:token`), jeté sur un 401.
+- **Forme canonique :** `user_id` Twitch ; un login ou une URL sont résolus par
+  `GET /users`.
+- **Fin du live :** confirmée sur 3 cycles consécutifs (anti micro-coupure).
+- **`viewers` :** absent au tout début d'un live, où Twitch répond 0.
+- **Prérequis :** `TWITCH_CLIENT_ID` + `TWITCH_CLIENT_SECRET`, sinon
+  `twitch_not_configured`.
 
 ---
 
@@ -98,7 +94,15 @@ filtre selon la config (`BLUESKY_ENABLED`, `INSTAGRAM_ENABLED`).
 
 ## RSS (`rss.py`)
 
-- **Détection :** polling conditionnel (`If-None-Match` / `If-Modified-Since`).
+- **Push :** si le flux déclare un hub (`<link rel="hub">`, HTTPS exigé), WebSub.
+  Le hub est mémorisé dans `state.hub` et passe la même garde anti-SSRF. Un push
+  sans contenu déclenche une lecture immédiate du flux.
+- **Repli :** polling conditionnel (`If-None-Match` / `If-Modified-Since`), sauf au
+  premier passage.
+- **Nouveauté ou non :** `state.known` garde les 100 dernières entrées vues. La dédup
+  Redis seule oublie au bout de 7 jours, alors qu'un flux garde ses vieux articles.
+- **Image :** `media:content`, `media:thumbnail`, pièce jointe, sinon la première
+  image du texte.
 - **Forme canonique :** l'URL du flux elle-même.
 - **`event_id` :** `rss:` + `sha256(url + guid)[:24]` (déterministe).
 - **Sécurité — LE point critique :** les URLs viennent des utilisateurs.

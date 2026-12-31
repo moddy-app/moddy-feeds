@@ -22,4 +22,4 @@ CREATE INDEX IF NOT EXISTS idx_targets_active_due
 -- toutes les 30 min, mais autant éviter le scan complet.
 CREATE INDEX IF NOT EXISTS idx_targets_push_until
     ON targets (platform, ((state ->> 'push_until')::bigint))
-    WHERE status = 'active';
+    WHERE status <> 'disabled';

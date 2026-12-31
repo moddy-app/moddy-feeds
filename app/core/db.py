@@ -138,8 +138,8 @@ async def upsert_target(
                     COALESCE(EXCLUDED.poll_interval, targets.poll_interval),
                     COALESCE(targets.poll_interval, EXCLUDED.poll_interval)
                 ),
-                status        = CASE WHEN targets.status = 'disabled'
-                                     THEN 'active' ELSE targets.status END
+                status        = 'active',
+                fail_count    = 0
             RETURNING (xmax = 0) AS inserted
             """,
             platform,
@@ -236,7 +236,7 @@ async def get_target(platform: str, target_id: str) -> Target | None:
 # par trois régimes, puis borné par le minimum de la plateforme.
 #
 #   $2 = défauts plateforme (jsonb)    $3 = minimums plateforme (jsonb)
-#   $4 = plancher si push actif        $5 = fenêtre chaude (s)   $6 = facteur chaud
+#   $4 = planchers push (jsonb)        $5 = fenêtre chaude (s)   $6 = facteur chaud
 #
 #  • push actif (`state.push_until` dans le futur) → on RALENTIT au plancher
 #    `$4` : WebSub/EventSub apportent déjà l'événement en quelques secondes, le
@@ -245,14 +245,15 @@ async def get_target(platform: str, target_id: str) -> Target | None:
 #  • cible en échec → on ESPACE proportionnellement à `fail_count` (×2, ×3… ×10),
 #    ce qui remplace l'ancienne exclusion pure des cibles `failing`.
 #
-# Le régime push l'emporte sur le régime chaud (GREATEST appliqué en premier),
-# sinon une cible push-ée récemment active serait pollée inutilement vite.
+# Les deux premiers se combinent : une cible push-ée qui vient de publier est
+# pollée au plancher push divisé par `$6`.
 _EFFECTIVE_INTERVAL_SQL = """
 GREATEST(
     (($3::jsonb) ->> t.platform)::int,
     (CASE
         WHEN COALESCE((t.state ->> 'push_until')::bigint, 0) > EXTRACT(EPOCH FROM now())
-            THEN GREATEST(COALESCE(t.poll_interval, (($2::jsonb) ->> t.platform)::int), $4::int)
+            THEN GREATEST(COALESCE(t.poll_interval, (($2::jsonb) ->> t.platform)::int),
+                          (($4::jsonb) ->> t.platform)::int)
         ELSE COALESCE(t.poll_interval, (($2::jsonb) ->> t.platform)::int)
      END)
     / (CASE
@@ -295,7 +296,7 @@ async def claim_due_targets(
     default_intervals: dict[str, int],
     min_intervals: dict[str, int],
     *,
-    push_fallback: int,
+    push_fallback: dict[str, int],
     hot_window: int,
     hot_factor: int,
     limit: int,
@@ -333,7 +334,7 @@ async def claim_due_targets(
             platforms,
             json.dumps(default_intervals),
             json.dumps(min_intervals),
-            push_fallback,
+            json.dumps(push_fallback),
             hot_window,
             hot_factor,
             min(min_intervals.values(), default=1),
@@ -347,7 +348,7 @@ async def scheduler_backlog(
     default_intervals: dict[str, int],
     min_intervals: dict[str, int],
     *,
-    push_fallback: int,
+    push_fallback: dict[str, int],
     hot_window: int,
     hot_factor: int,
 ) -> tuple[int, float]:
@@ -371,7 +372,7 @@ async def scheduler_backlog(
             platforms,
             json.dumps(default_intervals),
             json.dumps(min_intervals),
-            push_fallback,
+            json.dumps(push_fallback),
             hot_window,
             hot_factor,
             min(min_intervals.values(), default=1),
@@ -379,22 +380,14 @@ async def scheduler_backlog(
     return int(row["due_count"]), float(row["max_overdue"] or 0.0)
 
 
-async def count_active_targets(platform: str) -> int:
-    """Nombre de cibles actives d'une plateforme (sans charger les lignes)."""
-    async with get_pool().acquire() as conn:
-        return int(
-            await conn.fetchval(
-                "SELECT count(*) FROM targets WHERE status = 'active' AND platform = $1",
-                platform,
-            )
-        )
-
-
 async def fetch_active_targets(platform: str) -> list[Target]:
-    """Toutes les cibles actives d'une plateforme (utilisé par Bluesky/Twitch)."""
+    """Toutes les cibles suivies d'une plateforme (utilisé par Bluesky/Twitch).
+
+    `failing` comprises : un échec de poll ne doit pas couper le temps réel.
+    """
     async with get_pool().acquire() as conn:
         rows = await conn.fetch(
-            "SELECT * FROM targets WHERE status = 'active' AND platform = $1",
+            "SELECT * FROM targets WHERE status <> 'disabled' AND platform = $1",
             platform,
         )
     return [Target(r) for r in rows]
@@ -472,14 +465,21 @@ async def clear_push_lease(platform: str, target_id: str) -> None:
         )
 
 
-async def fetch_push_renewals(platform: str, before_epoch: int, limit: int) -> list[Target]:
-    """Cibles actives dont le lease push expire avant `before_epoch` (à renouveler)."""
+async def fetch_push_renewals(
+    platform: str, before_epoch: int, limit: int, *, state_key: str | None = None
+) -> list[Target]:
+    """Cibles dont le lease push expire avant `before_epoch` (à renouveler).
+
+    `state_key` restreint aux cibles qui ont cette clé dans leur état (les flux
+    RSS qui déclarent un hub).
+    """
     async with get_pool().acquire() as conn:
         rows = await conn.fetch(
             """
             SELECT * FROM targets
-            WHERE status = 'active'
+            WHERE status <> 'disabled'
               AND platform = $1
+              AND ($4::text IS NULL OR state ? $4)
               AND COALESCE((state ->> 'push_until')::bigint, 0) < $2
             ORDER BY COALESCE((state ->> 'push_until')::bigint, 0) ASC
             LIMIT $3
@@ -487,8 +487,48 @@ async def fetch_push_renewals(platform: str, before_epoch: int, limit: int) -> l
             platform,
             before_epoch,
             limit,
+            state_key,
         )
     return [Target(r) for r in rows]
+
+
+async def touch_event(platform: str, target_id: str) -> None:
+    """Note qu'une cible vient de publier (fenêtre chaude), sans toucher à son état."""
+    async with get_pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE targets SET last_event_at = now() WHERE platform = $1 AND target_id = $2",
+            platform,
+            target_id,
+        )
+
+
+async def request_poll_now(platform: str, target_id: str) -> None:
+    """Rend une cible due au prochain tick (push reçu sans contenu exploitable)."""
+    async with get_pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE targets SET last_poll_at = NULL WHERE platform = $1 AND target_id = $2",
+            platform,
+            target_id,
+        )
+
+
+async def retry_disabled_targets(after_hours: int = 24) -> int:
+    """Redonne un essai aux cibles désactivées depuis `after_hours`.
+
+    Sans ça, une cible désactivée après une longue panne de sa plateforme
+    resterait muette pour toujours, sans que personne ne le sache. `fail_count`
+    n'est pas remis à zéro : un nouvel échec la désactive aussitôt.
+    """
+    async with get_pool().acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE targets SET status = 'failing', last_poll_at = NULL
+            WHERE status = 'disabled'
+              AND last_poll_at < now() - make_interval(hours => $1::int)
+            """,
+            after_hours,
+        )
+    return int(result.split()[-1])
 
 
 async def register_failure(target: Target, *, disable_after: int = 50) -> None:

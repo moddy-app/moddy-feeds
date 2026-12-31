@@ -42,9 +42,9 @@ CREATE INDEX idx_targets_due ON targets (platform, status, last_poll_at);
 
 | Plateforme | Clés `state` |
 |---|---|
-| youtube | `etag`, `initialized`, `push_until` (lease WebSub) |
-| rss | `etag`, `last_modified`, `initialized` |
-| twitch | `live` (bool), `offline_cycles` (int), `meta_at`, `push_until` (session EventSub) |
+| youtube | `initialized`, `push_until` (lease WebSub) |
+| rss | `etag`, `last_modified`, `initialized`, `known` (100 dernières entrées vues), `hub` (`{url, topic}` si le flux en déclare un), `push_until` (lease WebSub) |
+| twitch | `live` (bool), `offline_cycles` (int), `meta_at`, `push_until` (EventSub) |
 | bluesky | `meta_at` (throttle profils ; le reste en mémoire + cursor Redis) |
 
 ### `push_until` — bail de couverture temps réel
@@ -52,13 +52,13 @@ CREATE INDEX idx_targets_due ON targets (platform, status, last_poll_at);
 Clé transverse, écrite **uniquement** par les workers push (`app/websub.py`,
 `app/connectors/twitch_eventsub.py`) : timestamp epoch jusqu'auquel la cible est
 couverte par un transport push. Le scheduler ralentit alors son polling au
-plancher `PUSH_FALLBACK_INTERVAL` (900 s).
+plancher de `PUSH_FALLBACK_INTERVALS`.
 
 Deux propriétés à ne pas casser :
 
 - **Bail court, renouvelé.** Un worker push qui meurt cesse de renouveler → le
   bail expire → le polling rapide reprend seul. Ne jamais poser un bail long
-  « puisque le websocket est stable ».
+  « puisque le push est stable ».
 - **Jamais écrasé par un poll.** `save_target_state` reprend `push_until` depuis
   la base et non depuis l'objet en mémoire, sinon un poll lent effacerait un
   bail posé pendant son exécution.

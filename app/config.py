@@ -41,7 +41,7 @@ class PollBounds:
 # conditionnel* (ETag / Last-Modified) : un poll sans nouveauté coûte un 304 de
 # quelques centaines d'octets. Les cibles couvertes par un transport push
 # (WebSub YouTube, EventSub Twitch) sont automatiquement ralenties par le
-# scheduler — cf. `PUSH_FALLBACK_INTERVAL` : le poll n'est plus qu'un filet.
+# scheduler — cf. `PUSH_FALLBACK_INTERVALS` : le poll n'est plus qu'un filet.
 POLL_BOUNDS: dict[str, PollBounds] = {
     "youtube": PollBounds(min=30, max=3600, default=120),
     "twitch": PollBounds(min=10, max=600, default=30),
@@ -51,8 +51,18 @@ POLL_BOUNDS: dict[str, PollBounds] = {
 }
 
 # Intervalle plancher appliqué à une cible dont le push est actif (`state.push_until`
-# dans le futur) : inutile de poller vite ce qui arrive déjà en temps réel.
-PUSH_FALLBACK_INTERVAL = 900
+# dans le futur) : inutile de poller vite ce qui arrive déjà en temps réel. Il
+# reste court, parce qu'un push perdu n'est rattrapé que par ce poll. Twitch est
+# groupé par 100 cibles, donc presque gratuit.
+PUSH_FALLBACK_INTERVALS: dict[str, int] = {
+    "youtube": 300,
+    "twitch": 60,
+    "rss": 600,
+    "instagram": 1800,
+}
+
+# Longueur minimale de PUSH_SECRET : c'est lui qui authentifie les callbacks.
+PUSH_SECRET_MIN_LENGTH = 32
 
 # Fenêtre « chaude » : après un événement, une cible est pollée `HOT_FACTOR` fois
 # plus vite pendant `HOT_WINDOW_SECONDS`. Les publications sont corrélées (série
@@ -83,18 +93,13 @@ class Settings(BaseSettings):
     twitch_client_id: str | None = Field(default=None, alias="TWITCH_CLIENT_ID")
     twitch_client_secret: str | None = Field(default=None, alias="TWITCH_CLIENT_SECRET")
 
-    # Twitch EventSub WebSocket (temps réel) — nécessite un *user* access token.
-    # Absent → le service reste en polling /streams, sans dégradation.
-    twitch_user_refresh_token: str | None = Field(
-        default=None, alias="TWITCH_USER_REFRESH_TOKEN"
-    )
-    eventsub_enabled: bool = Field(default=True, alias="EVENTSUB_ENABLED")
-
-    # WebSub YouTube (temps réel) — nécessite une URL publique joignable par Google.
-    # Absente → pas de serveur HTTP démarré, YouTube reste en polling.
-    websub_callback_url: str | None = Field(default=None, alias="WEBSUB_CALLBACK_URL")
-    websub_secret: str | None = Field(default=None, alias="WEBSUB_SECRET")
-    websub_port: int = Field(default=8080, alias="PORT")
+    # Temps réel (WebSub YouTube/RSS, EventSub Twitch) : exige une URL publique
+    # HTTPS et un secret. L'un des deux absent → aucun port ouvert, tout reste en
+    # polling. Railway fournit RAILWAY_PUBLIC_DOMAIN dès qu'un domaine est généré.
+    public_url_override: str | None = Field(default=None, alias="PUBLIC_URL")
+    railway_public_domain: str | None = Field(default=None, alias="RAILWAY_PUBLIC_DOMAIN")
+    push_secret: str | None = Field(default=None, alias="PUSH_SECRET")
+    http_port: int = Field(default=8080, alias="PORT")
     websub_lease_seconds: int = Field(default=432_000, alias="WEBSUB_LEASE_SECONDS")
 
     # Réglages runtime (valeurs par défaut sûres).
@@ -131,16 +136,23 @@ class Settings(BaseSettings):
         return bool(self.twitch_client_id and self.twitch_client_secret)
 
     @property
-    def eventsub_configured(self) -> bool:
-        """EventSub WS exige l'app Twitch *et* un refresh token utilisateur."""
-        return bool(
-            self.eventsub_enabled and self.twitch_configured and self.twitch_user_refresh_token
-        )
+    def public_url(self) -> str | None:
+        """URL publique du service, sans slash final."""
+        if self.public_url_override:
+            return self.public_url_override.rstrip("/")
+        if self.railway_public_domain:
+            return f"https://{self.railway_public_domain}"
+        return None
 
     @property
-    def websub_configured(self) -> bool:
-        """WebSub exige une URL de callback publique *et* un secret HMAC."""
-        return bool(self.websub_callback_url and self.websub_secret)
+    def push_configured(self) -> bool:
+        """Le temps réel exige une URL publique HTTPS *et* un secret assez long."""
+        return bool(
+            self.public_url
+            and self.public_url.startswith("https://")
+            and self.push_secret
+            and len(self.push_secret) >= PUSH_SECRET_MIN_LENGTH
+        )
 
 
 # Singleton importable : `from app.config import settings`.

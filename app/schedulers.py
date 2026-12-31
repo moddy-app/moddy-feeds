@@ -25,18 +25,22 @@ from __future__ import annotations
 import asyncio
 import time
 
+import httpx
+
 from app.config import (
     HOT_FACTOR,
     HOT_WINDOW_SECONDS,
     POLL_BOUNDS,
     POLLED_PLATFORMS,
-    PUSH_FALLBACK_INTERVAL,
+    PUSH_FALLBACK_INTERVALS,
     settings,
 )
 from app.connectors import available_platforms, get_connector
 from app.connectors.base import ResolveError
 from app.core import db, redis as r
 from app.core.events import publish_events
+from app.core.security import SSRFError
+from app.core.tasks import spawn
 from app.logging_config import get_logger
 
 log = get_logger(__name__)
@@ -48,6 +52,12 @@ _FAIL_DISABLE_AFTER = 50
 _last_tick_at: float | None = None
 # Un scheduler considéré figé au-delà de ce multiple du tick (cf. build_health_checks).
 _STALL_FACTOR = 3
+# … mais jamais en dessous : le tick est court (2 s) et un tick qui draine
+# plusieurs lots ou attend des sites lents dure légitimement plus longtemps.
+_STALL_MIN_SECONDS = 120.0
+
+# Polls en cours, toutes plateformes confondues.
+_in_flight: set[asyncio.Task] = set()
 
 # Échantillonnage du retard : toutes les N secondes (requête d'agrégat non gratuite).
 _BACKLOG_SAMPLE_EVERY = 60.0
@@ -66,6 +76,7 @@ def _bounds_map(key: str) -> dict[str, int]:
 
 async def run_scheduler() -> None:
     """Boucle principale du scheduler (tick périodique, cadence fixe)."""
+    global _last_tick_at
     sem = asyncio.Semaphore(settings.poll_concurrency)
     tick = settings.scheduler_tick_seconds
     loop = asyncio.get_running_loop()
@@ -81,11 +92,12 @@ async def run_scheduler() -> None:
         started = loop.time()
         try:
             await _scheduler_tick(sem)
-            global _last_tick_at
             _last_tick_at = time.monotonic()
             if started - last_sample >= _BACKLOG_SAMPLE_EVERY:
                 last_sample = started
                 await _log_backlog()
+                if retried := await db.retry_disabled_targets():
+                    log.info("retrying %d disabled target(s)", retried)
         except Exception:  # noqa: BLE001 — un tick raté ne doit pas tuer la boucle
             log.exception("scheduler tick failed")
 
@@ -101,35 +113,45 @@ async def _scheduler_tick(sem: asyncio.Semaphore) -> None:
 
     limit = settings.scheduler_batch_limit
     for _ in range(settings.scheduler_max_batches):
+        # Contre-pression : ne pas réserver plus que ce qu'on sait traiter bientôt.
+        if len(_in_flight) >= limit:
+            return
         due = await db.claim_due_targets(
             platforms,
             _bounds_map("default"),
             _bounds_map("min"),
-            push_fallback=PUSH_FALLBACK_INTERVAL,
+            push_fallback=PUSH_FALLBACK_INTERVALS,
             hot_window=HOT_WINDOW_SECONDS,
             hot_factor=HOT_FACTOR,
             limit=limit,
         )
         if not due:
             return
-        await _process_batch(sem, due)
+        _start_batch(sem, due)
         if len(due) < limit:
             return  # file vidée : inutile de redemander
 
 
-async def _process_batch(sem: asyncio.Semaphore, due: list) -> None:
+def _start_batch(sem: asyncio.Semaphore, due: list) -> None:
+    """Lance les polls d'un lot sans attendre leur fin.
+
+    Les cibles sont déjà réservées en base (`last_poll_at` estampillé), donc un
+    tick suivant ne les reprendra pas. Attendre ici ferait patienter toutes les
+    plateformes derrière le site le plus lent du lot (jusqu'au timeout HTTP).
+    """
     # Twitch : traitement groupé (batching /streams).
     twitch_targets = [t for t in due if t.platform == "twitch"]
-    other_targets = [t for t in due if t.platform != "twitch"]
-
-    tasks: list[asyncio.Task] = []
     if twitch_targets:
-        tasks.append(asyncio.create_task(_poll_twitch(twitch_targets)))
-    for target in other_targets:
-        tasks.append(asyncio.create_task(_poll_one(sem, target)))
+        _track(_poll_twitch(twitch_targets), "poll-twitch")
+    for target in due:
+        if target.platform != "twitch":
+            _track(_poll_one(sem, target), "poll")
 
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+
+def _track(coro, name: str) -> None:
+    task = spawn(coro, name)
+    _in_flight.add(task)
+    task.add_done_callback(_in_flight.discard)
 
 
 async def _log_backlog() -> None:
@@ -141,7 +163,7 @@ async def _log_backlog() -> None:
         platforms,
         _bounds_map("default"),
         _bounds_map("min"),
-        push_fallback=PUSH_FALLBACK_INTERVAL,
+        push_fallback=PUSH_FALLBACK_INTERVALS,
         hot_window=HOT_WINDOW_SECONDS,
         hot_factor=HOT_FACTOR,
     )
@@ -169,8 +191,9 @@ async def _poll_one(sem: asyncio.Semaphore, target) -> None:
     async with sem:
         try:
             events = await connector.poll(target)
-        except ResolveError as exc:
-            log.warning("poll soft-fail %s:%s — %s", target.platform, target.target_id, exc.code)
+        except (ResolveError, httpx.HTTPError, SSRFError) as exc:
+            reason = exc.code if isinstance(exc, ResolveError) else repr(exc)
+            log.warning("poll soft-fail %s:%s — %s", target.platform, target.target_id, reason)
             await db.register_failure(target, disable_after=_FAIL_DISABLE_AFTER)
             return
         except Exception:  # noqa: BLE001
@@ -213,7 +236,7 @@ async def build_health_checks() -> dict:
     stall_age = None
     if _last_tick_at is not None:
         stall_age = time.monotonic() - _last_tick_at
-    scheduler_ok = stall_age is not None and stall_age <= tick * _STALL_FACTOR
+    scheduler_ok = stall_age is not None and stall_age <= max(tick * _STALL_FACTOR, _STALL_MIN_SECONDS)
     checks["scheduler"] = {"ok": scheduler_ok, "last_tick_age_s": round(stall_age) if stall_age is not None else None}
 
     return {

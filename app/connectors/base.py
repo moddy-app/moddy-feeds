@@ -72,6 +72,13 @@ class Connector:
         """Poll une cible et retourne les événements normalisés à publier."""
         raise NotImplementedError
 
+    async def parse_push(self, body: bytes, target: Target) -> list[dict[str, Any]]:
+        """Événements d'un contenu poussé par WebSub (même format que `poll`).
+
+        Lève `ResolveError` si le contenu est vide ou illisible.
+        """
+        raise NotImplementedError
+
     async def on_subscribe(self, target: Target) -> None:
         """Hook post-abonnement (ex: Bluesky met à jour wantedDids)."""
         return None

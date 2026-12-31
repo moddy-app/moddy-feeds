@@ -1,6 +1,6 @@
 """Connecteur Twitch — polling Helix /streams (batch de 100), transitions live.
 
-Pas d'EventSub (aucun endpoint exposé). Le token applicatif (client credentials)
+Le push EventSub vit dans `twitch_eventsub.py` ; ce module est le filet. Le token applicatif (client credentials)
 est mis en cache Redis avec TTL = expires_in - 300 s. La détection des lives se
 fait par batch de 100 user_id par requête.
 
@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
-
 
 from app.config import settings
 from app.connectors.base import (
@@ -52,6 +51,7 @@ def make_live_event(
     à la dédup Redis de les faire cohabiter sans double notification — le plus
     rapide des deux gagne, l'autre est ignoré.
     """
+    channel_url = f"https://twitch.tv/{stream.get('user_login', '')}"
     return make_event(
         event_id=f"twitch:{stream['id']}",
         platform="twitch",
@@ -60,8 +60,13 @@ def make_live_event(
         author_name=stream.get("user_name") or display_name,
         author_avatar=avatar_url,
         title=stream.get("title"),
+        # `content` portait déjà le jeu : gardé pour les lecteurs existants.
         content=stream.get("game_name"),
-        url=f"https://twitch.tv/{stream.get('user_login', '')}",
+        game=stream.get("game_name"),
+        # 0 au tout début d'un live : la valeur est alors omise.
+        viewers=stream.get("viewer_count"),
+        url=channel_url,
+        author_url=channel_url,
         thumbnail=(stream.get("thumbnail_url") or "")
         .replace("{width}", "1280")
         .replace("{height}", "720"),
@@ -72,19 +77,14 @@ def make_live_event(
 class TwitchConnector(Connector):
     platform = "twitch"
 
-    def __init__(self) -> None:
-        # Renseigné par le worker EventSub à son démarrage (s'il est configuré).
-        # Permet aux hooks abonnement/désabonnement de reconfigurer le websocket
-        # à chaud, sans que ce module dépende du worker (import à sens unique).
-        self.eventsub: Any | None = None
-
     async def on_subscribe(self, target: Target) -> None:
-        if self.eventsub is not None:
-            await self.eventsub.watch(target.target_id)
+        from app.connectors import twitch_eventsub
 
-    async def on_unsubscribe(self, target_id: str) -> None:
-        if self.eventsub is not None:
-            await self.eventsub.unwatch(target_id)
+        await twitch_eventsub.subscribe(target.target_id)
+
+    # Pas de `on_unsubscribe` : la réconciliation périodique d'EventSub retire
+    # les abonnements dont la cible n'existe plus, et d'ici là leurs
+    # notifications sont ignorées.
 
     # ─── Token applicatif (cache Redis) ──────────────────────────────────────
     async def _get_token(self) -> str:
@@ -201,6 +201,8 @@ class TwitchConnector(Connector):
             resp = await http.get(_STREAMS_URL, params=params, headers=headers)
             if resp.status_code != 200:
                 log.warning("twitch /streams HTTP %s", resp.status_code)
+                if resp.status_code == 401:  # token révoqué avant son expiration
+                    await r.get_redis().delete(r.KEY_TWITCH_TOKEN)
                 return []
             return resp.json().get("data", [])
 

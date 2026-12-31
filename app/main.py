@@ -8,14 +8,16 @@ Tâches toujours lancées :
   • health monitor           (heartbeat sortant vers le Moddy Health Monitor)
   • betterstack heartbeat    (heartbeat sortant vers Better Stack, toutes les 3 min)
 
-Tâches conditionnelles (temps réel, activées par la config) :
-  • Twitch EventSub          (websocket sortant ; `TWITCH_USER_REFRESH_TOKEN`)
-  • serveur + renouvellement WebSub YouTube (HTTP entrant ; `WEBSUB_CALLBACK_URL`)
+  • lives YouTube programmés (si `YOUTUBE_API_KEY`)
 
-Les deux chemins temps réel sont des **accélérateurs**, jamais des dépendances :
-sans leur configuration, le service fonctionne à l'identique en polling, et si
-l'un d'eux tombe en marche, le lease `state.push_until` expire et le polling
-rapide reprend de lui-même.
+Tâches du temps réel, si une URL publique et `PUSH_SECRET` sont fournis :
+  • serveur HTTP des callbacks (`app/http_server.py`)
+  • renouvellement WebSub    (YouTube + flux RSS qui déclarent un hub)
+  • réconciliation EventSub  (Twitch)
+
+Le push est un **accélérateur**, jamais une dépendance : sans configuration, le
+service fonctionne en polling, et si le push tombe en marche, le bail
+`state.push_until` expire et le polling rapide reprend de lui-même.
 
 Arrêt propre sur SIGINT/SIGTERM : annulation des tâches puis fermeture des pools.
 """
@@ -82,25 +84,27 @@ async def main() -> None:
         bluesky: BlueskyConnector = get_connector("bluesky")  # type: ignore[assignment]
         tasks.append(asyncio.create_task(bluesky.run(), name="bluesky"))
 
-    if settings.eventsub_configured:
-        from app.connectors.twitch_eventsub import TwitchEventSub
+    if settings.youtube_api_key:
+        from app.connectors.youtube import run_upcoming_worker
 
-        eventsub = TwitchEventSub()
-        # Le connecteur relaie les hooks abonnement/désabonnement au websocket.
-        get_connector("twitch").eventsub = eventsub  # type: ignore[attr-defined]
-        tasks.append(asyncio.create_task(eventsub.run(), name="twitch-eventsub"))
-        log.info("twitch eventsub enabled (websocket transport)")
-    elif settings.eventsub_enabled and settings.twitch_configured:
-        log.info("twitch eventsub disabled: TWITCH_USER_REFRESH_TOKEN absent — polling seul")
-
-    if settings.websub_configured:
-        from app import websub
-
-        tasks.append(asyncio.create_task(websub.run_server(), name="websub-server"))
-        tasks.append(asyncio.create_task(websub.run_renewal_worker(), name="websub-renewal"))
-        log.info("youtube websub enabled (callback=%s)", settings.websub_callback_url)
+        tasks.append(asyncio.create_task(run_upcoming_worker(), name="youtube-upcoming"))
     else:
-        log.info("youtube websub disabled: WEBSUB_CALLBACK_URL/SECRET absents — polling seul")
+        log.warning("YOUTUBE_API_KEY absent: lives and durations of videos are not known")
+
+    if settings.push_configured:
+        from app import http_server, websub
+        from app.connectors import twitch_eventsub
+
+        tasks.append(asyncio.create_task(http_server.run_server(), name="http-server"))
+        tasks.append(asyncio.create_task(websub.run_renewal_worker(), name="websub-renewal"))
+        if settings.twitch_configured:
+            tasks.append(asyncio.create_task(twitch_eventsub.run(), name="twitch-eventsub"))
+        log.info("push enabled (%s)", settings.public_url)
+    else:
+        log.warning(
+            "push disabled, polling only: needs a public HTTPS domain and PUSH_SECRET "
+            "(32 characters or more)"
+        )
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

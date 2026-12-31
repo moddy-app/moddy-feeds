@@ -8,29 +8,21 @@ résistante aux redémarrages.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from app.core import redis as r
+from app.core.timeutils import parse_datetime, to_iso_utc
 from app.logging_config import get_logger
 
 log = get_logger(__name__)
 
-EventType = Literal["video", "post", "live", "article"]
+# `video`, `short` et `live` pour YouTube, `live` pour Twitch, `post` pour
+# Bluesky/Instagram, `article` pour RSS.
+EventType = Literal["video", "short", "live", "post", "article"]
 
-# Champs autorisés dans l'événement normalisé (contrat avec le bot, cf. PROMPT §4).
-_EVENT_FIELDS = (
-    "event_id",
-    "platform",
-    "type",
-    "target_id",
-    "author_name",
-    "author_avatar",
-    "title",
-    "content",
-    "url",
-    "thumbnail",
-    "published_at",
-)
+# Au-delà, la description ne tiendrait de toute façon pas dans un message.
+MAX_DESCRIPTION_LENGTH = 2000
 
 
 def make_event(
@@ -41,27 +33,74 @@ def make_event(
     target_id: str,
     author_name: str | None = None,
     author_avatar: str | None = None,
+    author_url: str | None = None,
     title: str | None = None,
     content: str | None = None,
+    description: str | None = None,
     url: str | None = None,
     thumbnail: str | None = None,
+    image: str | None = None,
+    duration: int | None = None,
+    game: str | None = None,
+    viewers: int | None = None,
     published_at: str | None = None,
 ) -> dict[str, Any]:
-    """Construit un événement normalisé (clés stables, valeurs None omises)."""
+    """Construit un événement normalisé (cf. docs/integration.md §4).
+
+    Clés stables ; une valeur vide est **omise**. `published_at` est ramené en
+    ISO 8601 UTC quel que soit le format de la source, et `detected_at` note
+    l'instant de la détection : leur écart est la latence du service.
+    """
+    parsed = parse_datetime(published_at)
     event = {
+        "author_name": author_name,
+        "author_avatar": author_avatar,
+        "author_url": author_url,
+        "title": title,
+        "content": content,
+        "description": (description or "").strip()[:MAX_DESCRIPTION_LENGTH],
+        "url": url,
+        "thumbnail": thumbnail,
+        "image": image,
+        "duration": duration,
+        "game": game,
+        "viewers": viewers,
+        "published_at": to_iso_utc(parsed) if parsed else published_at,
+    }
+    return {
         "event_id": event_id,
         "platform": platform,
         "type": type,
         "target_id": target_id,
-        "author_name": author_name,
-        "author_avatar": author_avatar,
-        "title": title,
-        "content": content,
-        "url": url,
-        "thumbnail": thumbnail,
-        "published_at": published_at,
+        **{k: v for k, v in event.items() if v not in (None, "", 0)},
+        "detected_at": to_iso_utc(datetime.now(timezone.utc)),
     }
-    return {k: v for k, v in event.items() if v is not None or k in ("event_id", "platform", "type", "target_id")}
+
+
+def _log_published(event: dict[str, Any]) -> None:
+    """Trace la publication et son délai de détection (publication → détection)."""
+    published = parse_datetime(event.get("published_at"))
+    detected = parse_datetime(event.get("detected_at"))
+    delay = round((detected - published).total_seconds(), 1) if published and detected else None
+    log.info(
+        "published %s (%s) detection_delay=%ss via=%s",
+        event["event_id"],
+        event.get("type"),
+        delay,
+        event.get("via", "poll"),
+    )
+
+
+async def already_seen(event_ids: list[str]) -> set[str]:
+    """Sous-ensemble des événements déjà vus (lecture seule, ne pose rien).
+
+    Sert à ne pas payer un appel d'API pour enrichir un contenu déjà notifié. La
+    dédup reste celle de `publish_event`.
+    """
+    if not event_ids:
+        return set()
+    values = await r.get_redis().mget([r.dedup_key(e) for e in event_ids])
+    return {e for e, v in zip(event_ids, values) if v is not None}
 
 
 async def is_duplicate(event_id: str) -> bool:
@@ -91,7 +130,7 @@ async def publish_event(event: dict[str, Any]) -> bool:
         maxlen=r.NOTIFICATIONS_MAXLEN,
         approximate=True,
     )
-    log.info("published %s (%s)", event_id, event.get("type"))
+    _log_published(event)
     return True
 
 
@@ -130,5 +169,5 @@ async def publish_events(events: list[dict[str, Any]]) -> int:
     await publish.execute()
 
     for event in fresh:
-        log.info("published %s (%s)", event["event_id"], event.get("type"))
+        _log_published(event)
     return len(fresh)
