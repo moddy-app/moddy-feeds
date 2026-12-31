@@ -188,7 +188,7 @@ dans la réponse.
 |---|---|---|---|
 | youtube | 30 s | 3600 s | 120 s |
 | twitch | 10 s | 600 s | 30 s |
-| rss | 60 s | 3600 s | 180 s |
+| rss | 60 s | 60 s | 60 s |
 | instagram (futur) | 600 s | 86400 s | 1800 s |
 | bluesky | — | — | temps réel (paramètre **ignoré**) |
 

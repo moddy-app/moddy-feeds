@@ -45,7 +45,9 @@ class PollBounds:
 POLL_BOUNDS: dict[str, PollBounds] = {
     "youtube": PollBounds(min=30, max=3600, default=120),
     "twitch": PollBounds(min=10, max=600, default=30),
-    "rss": PollBounds(min=60, max=3600, default=180),
+    # 60 s pour tout le monde : un flux sans hub WebSub n’a que ce chemin, et un poll
+    # sans nouveauté ne coûte qu’un 304.
+    "rss": PollBounds(min=60, max=60, default=60),
     "instagram": PollBounds(min=600, max=86_400, default=1800),
     "bluesky": PollBounds(min=0, max=0, default=0, realtime=True),
 }
